@@ -33,15 +33,40 @@ async function readFile(file: File): Promise<PDFFile> {
   return { id: ++nextId, name: file.name, data, pages: await countPages(data) };
 }
 
-function pickFiles(multiple: boolean): Promise<File[]> {
-  return new Promise((resolve) => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'application/pdf,.pdf';
-    input.multiple = multiple;
-    input.onchange = () => resolve([...(input.files ?? [])]);
-    input.click();
+/**
+ * Botón "Elegir PDF": un <label> con un <input type=file> real dentro de la página. Safari de
+ * iPhone no abre (o no avisa) un selector creado y "tocado" por código fuera de la página.
+ */
+function filePicker(id: string, icon: string, multiple: boolean) {
+  return `<label class="link-btn picker" id="${id}">${icon} <span></span>
+    <input type="file" accept="application/pdf,.pdf"${multiple ? ' multiple' : ''}></label>`;
+}
+
+/** Llama a `onFiles` con lo elegido y deja el selector listo para volver a elegir lo mismo. */
+function onPick(id: string, onFiles: (files: File[]) => Promise<void>) {
+  const input = $<HTMLInputElement>(`#${id} input`);
+  input.addEventListener('change', async () => {
+    const files = [...(input.files ?? [])];
+    input.value = '';
+    if (!files.length) return;
+    loading.add(id);
+    renderCompress(); renderMerge();
+    try {
+      await onFiles(files);
+    } finally {
+      loading.delete(id);
+      renderCompress(); renderMerge();
+    }
   });
+}
+
+/** Selectores que están leyendo archivos. */
+const loading = new Set<string>();
+function setPicker(id: string, text: string, disabled: boolean) {
+  const label = $(`#${id}`);
+  $('span', label).textContent = loading.has(id) ? 'Cargando PDF…' : text;
+  label.classList.toggle('disabled', disabled || loading.has(id));
+  $<HTMLInputElement>('input', label).disabled = disabled || loading.has(id);
 }
 
 function alertError(e: unknown) {
@@ -90,7 +115,7 @@ $('#app').innerHTML = `
   <div class="title-row"><h1>Comprimir PDF</h1><button class="icon-btn" id="info" aria-label="Información">ⓘ</button></div>
   ${!isStandalone && isIOS ? `<div class="card"><div class="row install-hint"><span class="file-icon">📲</span><div class="grow">Para tenerla como app: en Safari tocá <b>Compartir</b> y después <b>Agregar a inicio</b>. Funciona sin internet.</div></div></div>` : ''}
   <div class="section-header">1. Elegí el PDF</div>
-  <div class="card"><div id="c-file"></div><div class="row"><button class="link-btn" id="c-pick">📁 <span>Elegir PDF</span></button></div></div>
+  <div class="card"><div id="c-file"></div><div class="row">${filePicker('c-pick', '📁', false)}</div></div>
   <div class="section-header">2. ¿Cuánto puede pesar como máximo?</div>
   <div class="card">
     <div class="row"><div class="grow">Tamaño máximo</div>
@@ -107,7 +132,7 @@ $('#app').innerHTML = `
 <section class="screen" id="merge">
   <div class="title-row"><h1>Unir PDFs</h1><button class="icon-btn" id="m-clear" hidden>Vaciar</button></div>
   <div class="section-header">1. PDFs en el orden en que se van a unir</div>
-  <div class="card"><div id="m-list"></div><div class="row"><button class="link-btn" id="m-pick">➕ <span>Elegir PDFs</span></button></div></div>
+  <div class="card"><div id="m-list"></div><div class="row">${filePicker('m-pick', '➕', true)}</div></div>
   <div class="section-footer" id="m-hint"></div>
   <div id="m-step2" hidden>
     <div class="section-header">2. Nombre del archivo nuevo</div>
@@ -159,9 +184,7 @@ function setMax(mb: number, updateField = true) {
 }
 const maxBytes = () => safetyMargin(Math.trunc(C.maxMB * 1_000_000));
 
-$('#c-pick').addEventListener('click', async () => {
-  const [file] = await pickFiles(false);
-  if (!file) return;
+onPick('c-pick', async ([file]) => {
   try {
     setCompressInput(await readFile(file));
   } catch (e) { alertError(e); }
@@ -205,8 +228,7 @@ $('#c-go').addEventListener('click', async () => {
 function renderCompress() {
   const f = C.input;
   $('#c-file').innerHTML = f ? fileRow(f.name, `${formatBytes(f.data.length)} · ${f.pages} pág.`) : '';
-  $('#c-pick span').textContent = f ? 'Elegir otro PDF' : 'Elegir PDF';
-  $<HTMLButtonElement>('#c-pick').disabled = C.running;
+  setPicker('c-pick', f ? 'Elegir otro PDF' : 'Elegir PDF', C.running);
   $('#c-chips').innerHTML = presets
     .map((mb) => `<button class="chip ${Math.abs(C.maxMB - mb) < 0.001 ? 'on' : ''}" data-mb="${mb}">${sizeLabel(mb)}</button>`)
     .join('');
@@ -268,14 +290,14 @@ $('#c-result').addEventListener('click', (e) => {
 const Mg = { items: [] as PDFFile[], running: false, result: null as PDFFile | null };
 const nameInput = $<HTMLInputElement>('#m-name');
 
-$('#m-pick').addEventListener('click', async () => {
-  const files = await pickFiles(true);
+onPick('m-pick', async (files) => {
   for (const file of files) {
     try {
       Mg.items.push(await readFile(file));
     } catch (e) { alertError(e); }
   }
-  if (files.length) { Mg.result = null; renderMerge(); }
+  Mg.result = null;
+  renderMerge();
 });
 $('#m-clear').addEventListener('click', () => { Mg.items = []; Mg.result = null; renderMerge(); });
 $('#m-list').addEventListener('click', (e) => {
@@ -322,7 +344,7 @@ function renderMerge() {
         <button data-op="del" data-i="${i}" class="del" aria-label="Sacar">✕</button>
       </span></div>`)
     .join('');
-  $('#m-pick span').textContent = n ? 'Agregar más PDFs' : 'Elegir PDFs';
+  setPicker('m-pick', n ? 'Agregar más PDFs' : 'Elegir PDFs', Mg.running);
   $('#m-clear').hidden = n === 0;
   $('#m-hint').textContent = n > 1 ? 'Para cambiar el orden, usá las flechas ↑ ↓. Para sacar uno, tocá ✕.' : '';
   $('#m-step2').hidden = n < 2;

@@ -140,3 +140,9 @@ details summary { cursor: pointer; color: var(--accent); }
 .tabbar button.dot::after {
   content: ''; position: absolute; top: 6px; left: calc(50% + 12px); width: 9px; height: 9px; border-radius: 50%; background: var(--red);
 }
+
+/* Selector de archivos: el <input> real queda encima del texto, invisible, para que el toque
+   lo abra directamente (lo que Safari de iPhone necesita). */
+.picker { position: relative; cursor: pointer; }
+.picker input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 0; }
+.picker.disabled { opacity: 0.4; pointer-events: none; }
