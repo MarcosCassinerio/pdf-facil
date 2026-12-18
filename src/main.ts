@@ -124,6 +124,7 @@ $('#app').innerHTML = `
   </div>
   <div class="section-footer" id="c-footer"></div>
   <button class="primary" id="c-go"></button>
+  <div class="section-footer" id="c-done-hint" hidden>Para comprimirlo de nuevo, elegí otro tamaño máximo.</div>
   <div class="progress" id="c-progress" hidden><progress max="1" value="0"></progress><div class="progress-text"></div>
     <div class="section-footer" style="margin:8px 0 0">Mientras tanto podés usar Unir u otra pestaña. Si cambiás de app o se bloquea el teléfono, iOS la pausa y sigue cuando volvés.</div></div>
   <div id="c-result"></div>
@@ -162,12 +163,22 @@ function showTab(tab: string) {
 
 // ---- Comprimir ---------------------------------------------------------------------------
 
+/** Una compresión hecha del archivo actual. */
+interface Compression {
+  result: CompressionResult;
+  maxMB: number;
+  at: Date;
+}
+
 const C = {
   input: null as PDFFile | null,
   maxMB: Number(localStorage.getItem('maxSizeMB')) || 3,
   running: false,
-  result: null as CompressionResult | null,
+  /** Compresiones del archivo actual, la más nueva primero. Se vacía al cambiar de archivo. */
+  history: [] as Compression[],
 };
+/** Ya se comprimió este archivo a este tamaño: el botón queda bloqueado hasta cambiarlo. */
+const alreadyDone = () => C.history.some((h) => Math.abs(h.maxMB - C.maxMB) < 0.0005);
 const sizeInput = $<HTMLInputElement>('#c-size');
 sizeInput.value = formatNum(C.maxMB);
 sizeInput.addEventListener('input', () => {
@@ -195,27 +206,28 @@ function setCompressInput(f: PDFFile) {
     return false;
   }
   C.input = f;
-  C.result = null;
+  C.history = [];
   renderCompress();
   return true;
 }
 
 $('#c-go').addEventListener('click', async () => {
-  if (!C.input || C.running) return;
+  if (!C.input || C.running || alreadyDone()) return;
   sizeInput.blur();
   C.running = true;
-  C.result = null;
   renderCompress();
   const bar = $<HTMLProgressElement>('#c-progress progress');
   const text = $('#c-progress .progress-text');
   bar.value = 0;
   text.textContent = '';
   const input = C.input;
+  const maxMB = C.maxMB;
   try {
-    C.result = await whileBusy(() => compress(input.data, maxBytes(), (t, v) => {
+    const result = await whileBusy(() => compress(input.data, safetyMargin(Math.trunc(maxMB * 1_000_000)), (t, v) => {
       bar.value = v;
       text.textContent = `Probando: ${t}`;
     }));
+    if (C.input === input) C.history.unshift({ result, maxMB, at: new Date() });
     // Si el usuario estaba en Unir, que sepa que terminó.
     if (!$('#compress').classList.contains('active')) markTab('compress');
   } catch (e) {
@@ -235,18 +247,53 @@ function renderCompress() {
   $('#c-footer').textContent =
     `Se apunta a ${formatBytes(maxBytes())} (un poco menos, por seguridad) con la mejor calidad posible. Los colores siempre se conservan.`;
   const go = $<HTMLButtonElement>('#c-go');
-  go.disabled = !f || C.running || !(C.maxMB > 0);
-  go.innerHTML = C.running ? '<span class="spinner"></span>Comprimiendo…' : 'Comprimir';
+  const done = !C.running && alreadyDone();
+  go.disabled = !f || C.running || !(C.maxMB > 0) || done;
+  go.innerHTML = C.running ? '<span class="spinner"></span>Comprimiendo…'
+    : done ? `Ya está comprimido a ${sizeLabel(C.maxMB)}` : 'Comprimir';
+  $('#c-done-hint').hidden = !done;
   $('#c-progress').hidden = !C.running;
-  $('#c-result').innerHTML = C.result ? resultHTML(C.result) : '';
+  $('#c-result').innerHTML = historyHTML();
 }
 $('#c-chips').addEventListener('click', (e) => {
   const mb = (e.target as HTMLElement).closest<HTMLElement>('[data-mb]')?.dataset.mb;
   if (mb) setMax(Number(mb));
 });
 
-function resultHTML(r: CompressionResult) {
-  const label = sizeLabel(C.maxMB);
+/** Hora de cada compresión; la fecha solo si hay compresiones de días distintos. */
+function whenLabel(at: Date) {
+  const days = new Set(C.history.map((h) => h.at.toDateString()));
+  const time = at.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  if (days.size < 2) return time;
+  return `${at.toLocaleDateString('es-AR', { day: 'numeric', month: 'numeric' })} ${time}`;
+}
+
+function historyHTML() {
+  if (!C.history.length) return '';
+  const [latest, ...older] = C.history;
+  return `<div class="section-header">Resultado · máx. ${sizeLabel(latest.maxMB)} · ${whenLabel(latest.at)}</div>
+    ${resultHTML(latest, 0)}
+    ${older.length ? `<div class="section-header">Compresiones anteriores de este archivo</div>
+      <div class="card">${older.map((h, k) => olderHTML(h, k + 1)).join('')}</div>` : ''}`;
+}
+
+/** Una compresión anterior, resumida. */
+function olderHTML(h: Compression, i: number) {
+  const r = h.result;
+  const what = !r.method ? 'No hizo falta comprimirlo' : r.method.name;
+  return `<div class="row"><div class="stack grow" style="gap:8px">
+    <div class="before-after">
+      <span class="small muted">${whenLabel(h.at)} · máx. ${sizeLabel(h.maxMB)}</span>
+      <span class="${r.fits ? 'ok' : 'warn'}">${formatBytes(r.originalBytes)} → ${formatBytes(r.bytes)}</span>
+    </div>
+    <div class="small muted">${esc(what)}</div>
+    ${actionsHTML(i)}
+  </div></div>`;
+}
+
+function resultHTML(h: Compression, i: number) {
+  const r = h.result;
+  const label = sizeLabel(h.maxMB);
   let status;
   if (!r.method) status = `<div class="ok">✅ Ya pesa menos de ${label}. No hizo falta comprimirlo.</div>`;
   else if (r.fits) status = `<div class="ok">✅ Listo: pesa menos de ${label}, con margen</div>`;
@@ -264,7 +311,7 @@ function resultHTML(r: CompressionResult) {
         .map((a) => `<div class="attempt"><span>${esc(a.name)}</span><span class="${a.fits ? 'ok' : 'muted'}">${formatBytes(a.bytes)}</span></div>`)
         .join('')}</details></div>`
     : '';
-  return `<div class="section-header">Resultado</div><div class="card">
+  return `<div class="card">
     <div class="row">${status}</div>
     <div class="row"><div class="before-after">
       <div class="stack"><span class="small muted">Antes</span><span class="big">${formatBytes(r.originalBytes)}</span></div>
@@ -272,17 +319,18 @@ function resultHTML(r: CompressionResult) {
       <div class="stack" style="align-items:flex-end"><span class="small muted">Ahora</span><span class="big ${r.fits ? 'ok' : 'warn'}">${formatBytes(r.bytes)}</span></div>
     </div></div>
     ${method}
-    <div class="row">${actionsHTML('c')}</div>
+    <div class="row">${actionsHTML(i)}</div>
     ${attempts}
   </div>`;
 }
 
-function compressedName() {
-  return C.result?.method ? `${baseName(C.input!.name)} (comprimido).pdf` : C.input!.name;
+function compressedName(h: Compression) {
+  return h.result.method ? `${baseName(C.input!.name)} (comprimido).pdf` : C.input!.name;
 }
 $('#c-result').addEventListener('click', (e) => {
-  const act = (e.target as HTMLElement).closest<HTMLElement>('[data-act]')?.dataset.act;
-  if (act && C.result) resultAction(act, C.result.data, compressedName());
+  const b = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
+  const h = b && C.history[Number(b.dataset.i)];
+  if (b && h) resultAction(b.dataset.act!, h.result.data, compressedName(h));
 });
 
 // ---- Unir -------------------------------------------------------------------------------
@@ -355,7 +403,7 @@ function renderMerge() {
   $('#m-result').innerHTML = r
     ? `<div class="section-header">Resultado</div><div class="card">
         ${fileRow(r.name, `${r.pages} pág. · ${formatBytes(r.data.length)}`)}
-        <div class="row">${actionsHTML('m')}</div>
+        <div class="row">${actionsHTML()}</div>
         <div class="row"><button class="link-btn" data-act="compress">⇲ Comprimir este PDF</button></div></div>`
     : '';
 }
@@ -367,13 +415,13 @@ function fileRowInner(name: string, detail: string) {
 }
 const fileRow = (name: string, detail: string) => `<div class="row">${fileRowInner(name, detail)}</div>`;
 
-function actionsHTML(_: string) {
+function actionsHTML(i = 0) {
   return `<div class="stack grow" style="gap:10px">
     <div class="btn-row">
-      <button class="secondary-btn" data-act="view">👁 Ver</button>
-      <button class="secondary-btn" data-act="share">⇪ Compartir</button>
+      <button class="secondary-btn" data-act="view" data-i="${i}">👁 Ver</button>
+      <button class="secondary-btn" data-act="share" data-i="${i}">⇪ Compartir</button>
     </div>
-    <button class="secondary-btn filled" data-act="save">📁 Guardar</button>
+    <button class="secondary-btn filled" data-act="save" data-i="${i}">📁 Guardar</button>
   </div>`;
 }
 
@@ -495,6 +543,7 @@ if (import.meta.env.DEV && location.hash === '#selftest') {
 
 // Solo en desarrollo: cargar un PDF de prueba en la interfaz (para probar los botones reales).
 if (import.meta.env.DEV) {
+  (window as unknown as Record<string, unknown>).__dev = { C, renderCompress };
   (window as unknown as Record<string, unknown>).__devLoad = async (name: string) => {
     const data = new Uint8Array(await (await fetch(`/testdata/${name}`)).arrayBuffer());
     return setCompressInput({ id: ++nextId, name, data, pages: await countPages(data) });
